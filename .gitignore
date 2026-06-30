@@ -1,0 +1,31 @@
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+.env/
+
+# Accidental local backup from the previous .gitignore directory
+.gitignore.backup/
+
+# Sensitive input workbooks and generated outputs
+data/input/*
+!data/input/.gitkeep
+data/output/*
+!data/output/.gitkeep
+data/archive/*
+!data/archive/.gitkeep
+
+# Excel/CSV safety net anywhere in the repo
+*.xlsm
+*.xlsx
+*.xls
+*.csv
+~$*.xlsx
+
+# Unused legacy scripts
+src/etl/archive/
+
+# Local/editor noise
+.vscode/
+.DS_Store
+Thumbs.db
