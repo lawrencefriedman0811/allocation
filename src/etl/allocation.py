@@ -1,9 +1,7 @@
 """Join allocItems (activity items) with partnerPercentages results.
 
 Join logic:
-  - Where saMethod is present  -> join allocItems.saMethod == partner.allocMethod
-  - Where saMethod is blank     -> join allocItems.defaultAllocation == partner.DynamicColumn
-The trailing "%" text is stripped from DynamicColumn before matching.
+    - Join allocItems.allocMethodID == partner.allocMethod.
 The result is a FULL (outer) join: every row from both inputs is retained.
 """
 import pandas as pd
@@ -26,13 +24,6 @@ def _norm_id(value):
     return str(value).strip()
 
 
-def _strip_pct(value):
-    """Remove the '%' text used in DynamicColumn so it can match defaultAllocation."""
-    if pd.isna(value):
-        return None
-    return str(value).replace("%", "").strip()
-
-
 def join_allocations():
     alloc = pd.read_csv(ALLOC_CSV)
     partners = pd.read_csv(PARTNER_CSV)
@@ -48,40 +39,22 @@ def join_allocations():
 
     # Build normalized join keys.
     partners["_allocMethod_key"] = partners["allocMethod"].map(_norm_id)
-    partners["_dynamic_key"] = partners["DynamicColumn"].map(_strip_pct)
-    alloc["_saMethod_key"] = alloc["saMethod"].map(_norm_id)
-    alloc["_default_key"] = alloc["defaultAllocation"].map(_strip_pct)
+    alloc["_allocMethodID_key"] = alloc["allocMethodID"].map(_norm_id)
 
-    sa_present = alloc["_saMethod_key"].notna()
-    alloc_sa = alloc[sa_present].copy()
-    alloc_def = alloc[~sa_present].copy()
-
-    # Group A: saMethod -> allocMethod
-    merged_sa = alloc_sa.merge(
+    merged_alloc = alloc.merge(
         partners,
         how="left",
-        left_on="_saMethod_key",
+        left_on="_allocMethodID_key",
         right_on="_allocMethod_key",
         suffixes=("", "_partner"),
     )
 
-    # Group B: defaultAllocation -> DynamicColumn (with '%' removed)
-    merged_def = alloc_def.merge(
-        partners,
-        how="left",
-        left_on="_default_key",
-        right_on="_dynamic_key",
-        suffixes=("", "_partner"),
-    )
-
-    # Partner rows that matched in neither group are added once (full outer join).
-    matched_pidx = set()
-    for m in (merged_sa, merged_def):
-        matched_pidx.update(m["_pidx"].dropna().astype(int).tolist())
+    # Partner rows that matched no allocation rows are added once (full outer join).
+    matched_pidx = set(merged_alloc["_pidx"].dropna().astype(int).tolist())
     unmatched_partners = partners[~partners["_pidx"].isin(matched_pidx)].copy()
 
     combined = pd.concat(
-        [merged_sa, merged_def, unmatched_partners], ignore_index=True
+        [merged_alloc, unmatched_partners], ignore_index=True
     )
 
     # Partner-level allocation amounts.
@@ -100,8 +73,7 @@ def join_allocations():
     combined.to_csv(OUTPUT_CSV, index=False)
     print(f"Saved {len(combined)} rows to {OUTPUT_CSV}")
     print(
-        f"  matched/alloc(saMethod)={len(merged_sa)}  "
-        f"alloc(default)={len(merged_def)}  "
+        f"  matched/allocMethodID={len(merged_alloc)}  "
         f"partner-only={len(unmatched_partners)}"
     )
     print("Preview:")
