@@ -25,9 +25,14 @@ def _num(series):
     return pd.to_numeric(series, errors="coerce")
 
 
-def join_part2():
-    r_and_b = pd.read_csv(RANDB_CSV)
-    k2 = pd.read_csv(K2PART2_CSV)
+def join_part2(
+    r_and_b_df: pd.DataFrame | None = None,
+    k2_df: pd.DataFrame | None = None,
+    *,
+    output_csv: Path | str = OUTPUT_CSV,
+):
+    r_and_b = r_and_b_df.copy() if r_and_b_df is not None else pd.read_csv(RANDB_CSV)
+    k2 = k2_df.copy() if k2_df is not None else pd.read_csv(K2PART2_CSV)
     k2.insert(0, "_k2_row_id", range(1, len(k2) + 1))
 
     # Unique identifier for each rAndb row (each "join" that gets expanded by
@@ -62,8 +67,9 @@ def join_part2():
     helper_cols = [c for c in merged.columns if c.startswith("_")]
     merged = merged.drop(columns=helper_cols)
 
-    merged.to_csv(OUTPUT_CSV, index=False)
-    print(f"Saved {len(merged)} rows to {OUTPUT_CSV}")
+    output_csv = Path(output_csv)
+    merged.to_csv(output_csv, index=False)
+    print(f"Saved {len(merged)} rows to {output_csv}")
     print(f"  rAndb rows={len(r_and_b)}  k2Part2 rows={len(k2)}")
     print("Preview:")
     print(merged.head(10).to_string(index=False))

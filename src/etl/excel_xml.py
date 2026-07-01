@@ -13,6 +13,12 @@ import pandas as pd
 NS_MAIN = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 CELL_REF_RE = re.compile(r"([A-Z]+)(\d+)")
 
+_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_C_TAG = f"{{{_NS}}}c"
+_V_TAG = f"{{{_NS}}}v"
+_ROW_TAG = f"{{{_NS}}}row"
+_T_TAG = f"{{{_NS}}}t"
+
 
 def col_to_num(col_letters: str) -> int:
     """Convert Excel column letters to a 1-based column number."""
@@ -33,11 +39,21 @@ def num_to_col(col_idx: int) -> str:
 
 def cell_to_rc(cell_ref: str) -> tuple[int, int]:
     """Convert an Excel cell reference like 'AI12' to (row, col)."""
-    match = CELL_REF_RE.fullmatch(cell_ref)
-    if not match:
+    col = 0
+    idx = 0
+    for ch in cell_ref:
+        o = ord(ch)
+        if 65 <= o <= 90:        # A-Z
+            col = col * 26 + (o - 64)
+            idx += 1
+        elif 97 <= o <= 122:     # a-z (defensive)
+            col = col * 26 + (o - 96)
+            idx += 1
+        else:
+            break
+    if idx == 0:
         raise ValueError(f"Invalid cell reference: {cell_ref}")
-    col_letters, row_text = match.groups()
-    return int(row_text), col_to_num(col_letters)
+    return int(cell_ref[idx:]), col
 
 
 def range_boundaries(ref: str) -> tuple[int, int, int, int]:
@@ -117,27 +133,30 @@ def get_sheet_path(zf: ZipFile, sheet_name: str) -> str:
 
 
 def _cell_value(cell, shared_strings: list[str]):
-    cell_type = cell.attrib.get("t")
+    cell_type = cell.get("t")
 
     if cell_type == "inlineStr":
-        parts = [
-            text_node.text or ""
-            for text_node in cell.iter("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t")
-        ]
-        return "".join(parts)
+        return "".join(t.text or "" for t in cell.iter(_T_TAG))
 
-    value_node = cell.find("m:v", NS_MAIN)
+    # The value node <v> is a direct child of <c> (a formula cell also has an
+    # <f> child first). Iterating children is far faster than a namespaced find.
+    value_node = None
+    for child in cell:
+        if child.tag == _V_TAG:
+            value_node = child
+            break
     if value_node is None:
         return None
 
+    text = value_node.text
     if cell_type == "s":
-        shared_string_index = int(value_node.text)
+        shared_string_index = int(text)
         if 0 <= shared_string_index < len(shared_strings):
             return shared_strings[shared_string_index]
         return None
     if cell_type == "b":
-        return bool(int(value_node.text))
-    return to_number_if_possible(value_node.text)
+        return bool(int(text))
+    return to_number_if_possible(text)
 
 
 def _inside_bounds(
@@ -160,6 +179,83 @@ def _inside_bounds(
     return True
 
 
+def _store_streamed_cell(
+    element,
+    shared_strings: list[str],
+    values: dict[tuple[int, int], object],
+    *,
+    min_row: int | None,
+    max_row: int | None,
+    min_col: int | None,
+    max_col: int | None,
+) -> None:
+    ref = element.get("r")
+    if not ref:
+        return
+    row_idx, col_idx = cell_to_rc(ref)
+    if not _inside_bounds(
+        row_idx,
+        col_idx,
+        min_row=min_row,
+        max_row=max_row,
+        min_col=min_col,
+        max_col=max_col,
+    ):
+        return
+    value = _cell_value(element, shared_strings)
+    if value is None:
+        return
+    if type(value) is str:
+        value = value.strip()
+        if not value:
+            return
+    values[(row_idx, col_idx)] = value
+
+
+def _read_sheet_values_streaming(
+    zf: ZipFile,
+    sheet_path: str,
+    shared_strings: list[str],
+    *,
+    min_row: int | None,
+    max_row: int | None,
+    min_col: int | None,
+    max_col: int | None,
+) -> dict[tuple[int, int], object]:
+    """Stream worksheet XML, stopping once ``max_row`` is passed.
+
+    Worksheets store rows in ascending order, so once a ``<row>`` begins beyond
+    ``max_row`` we can stop parsing entirely instead of materializing the whole
+    DOM. This is a large win for sheets with big trailing empty/styled regions.
+    """
+    values: dict[tuple[int, int], object] = {}
+
+    with zf.open(sheet_path) as stream:
+        for event, element in ET.iterparse(stream, events=("start", "end")):
+            if event == "start":
+                if element.tag == _ROW_TAG and max_row is not None:
+                    ref = element.get("r")
+                    if ref is not None and int(ref) > max_row:
+                        break
+                continue
+
+            if element.tag == _C_TAG:
+                _store_streamed_cell(
+                    element,
+                    shared_strings,
+                    values,
+                    min_row=min_row,
+                    max_row=max_row,
+                    min_col=min_col,
+                    max_col=max_col,
+                )
+                element.clear()
+            elif element.tag == _ROW_TAG:
+                element.clear()
+
+    return values
+
+
 def read_sheet_values(
     zf: ZipFile,
     sheet_path: str,
@@ -171,16 +267,31 @@ def read_sheet_values(
     max_col: int | None = None,
 ) -> dict[tuple[int, int], object]:
     """Read cached cell values from worksheet XML into {(row, col): value}."""
+    if max_row is not None:
+        return _read_sheet_values_streaming(
+            zf,
+            sheet_path,
+            shared_strings,
+            min_row=min_row,
+            max_row=max_row,
+            min_col=min_col,
+            max_col=max_col,
+        )
+
     root = ET.fromstring(zf.read(sheet_path))
     values: dict[tuple[int, int], object] = {}
 
-    for cell in root.iter("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}c"):
-        ref = cell.attrib.get("r")
+    no_bounds = (
+        min_row is None and max_row is None and min_col is None and max_col is None
+    )
+
+    for cell in root.iter(_C_TAG):
+        ref = cell.get("r")
         if not ref:
             continue
 
         row_idx, col_idx = cell_to_rc(ref)
-        if not _inside_bounds(
+        if not no_bounds and not _inside_bounds(
             row_idx,
             col_idx,
             min_row=min_row,
@@ -190,9 +301,14 @@ def read_sheet_values(
         ):
             continue
 
-        value = clean(_cell_value(cell, shared_strings))
-        if value is not None:
-            values[(row_idx, col_idx)] = value
+        value = _cell_value(cell, shared_strings)
+        if value is None:
+            continue
+        if type(value) is str:
+            value = value.strip()
+            if not value:
+                continue
+        values[(row_idx, col_idx)] = value
 
     return values
 

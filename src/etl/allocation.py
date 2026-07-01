@@ -2,7 +2,7 @@
 
 Join logic:
     - Join allocItems.allocMethodID == partner.allocMethod.
-The result is a FULL (outer) join: every row from both inputs is retained.
+The result keeps only matched rows from both inputs.
 """
 import pandas as pd
 from pathlib import Path
@@ -14,6 +14,7 @@ PARTNER_CSV = OUTPUT_DIR / "partner_percentages_transformed.csv"
 OUTPUT_CSV = OUTPUT_DIR / "allocation_output.csv"
 DIFF_SUMMARY_CSV = OUTPUT_DIR / "allocation_difference_summary.csv"
 RANDB_CSV = OUTPUT_DIR / "rAndb.csv"
+UNMATCHED_PARTNER_CSV = OUTPUT_DIR / "partner_unmatched_output.csv"
 
 def _norm_id(value):
     """Normalize an id-style join key to a comparable string (None if blank)."""
@@ -24,9 +25,17 @@ def _norm_id(value):
     return str(value).strip()
 
 
-def join_allocations():
-    alloc = pd.read_csv(ALLOC_CSV)
-    partners = pd.read_csv(PARTNER_CSV)
+def join_allocations(
+    alloc_df: pd.DataFrame | None = None,
+    partners_df: pd.DataFrame | None = None,
+    *,
+    output_csv: Path | str = OUTPUT_CSV,
+    diff_summary_csv: Path | str = DIFF_SUMMARY_CSV,
+    r_and_b_csv: Path | str = RANDB_CSV,
+    unmatched_partner_csv: Path | str = UNMATCHED_PARTNER_CSV,
+):
+    alloc = alloc_df.copy() if alloc_df is not None else pd.read_csv(ALLOC_CSV)
+    partners = partners_df.copy() if partners_df is not None else pd.read_csv(PARTNER_CSV)
 
     # Drop [END] sentinel rows from the partner data.
     end_mask = partners.astype(str).apply(
@@ -34,27 +43,27 @@ def join_allocations():
     ).any(axis=1)
     partners = partners[~end_mask].reset_index(drop=True)
 
-    # Tag partner rows so we can detect ones that never match (for the full join).
+    partner_columns = list(partners.columns)
+
+    # Tag partner rows so we can persist unmatched diagnostics.
     partners["_pidx"] = range(len(partners))
 
     # Build normalized join keys.
     partners["_allocMethod_key"] = partners["allocMethod"].map(_norm_id)
     alloc["_allocMethodID_key"] = alloc["allocMethodID"].map(_norm_id)
 
-    merged_alloc = alloc.merge(
+    alloc_keys = set(alloc["_allocMethodID_key"].dropna())
+    unmatched_partners = partners[
+        (~partners["_allocMethod_key"].isin(alloc_keys))
+        & (partners["_allocMethod_key"].notna())
+    ][partner_columns].copy()
+
+    combined = alloc.merge(
         partners,
-        how="left",
+        how="inner",
         left_on="_allocMethodID_key",
         right_on="_allocMethod_key",
         suffixes=("", "_partner"),
-    )
-
-    # Partner rows that matched no allocation rows are added once (full outer join).
-    matched_pidx = set(merged_alloc["_pidx"].dropna().astype(int).tolist())
-    unmatched_partners = partners[~partners["_pidx"].isin(matched_pidx)].copy()
-
-    combined = pd.concat(
-        [merged_alloc, unmatched_partners], ignore_index=True
     )
 
     # Partner-level allocation amounts.
@@ -70,14 +79,21 @@ def join_allocations():
     helper_cols = [c for c in combined.columns if c.startswith("_")]
     combined = combined.drop(columns=helper_cols)
 
-    combined.to_csv(OUTPUT_CSV, index=False)
-    print(f"Saved {len(combined)} rows to {OUTPUT_CSV}")
-    print(
-        f"  matched/allocMethodID={len(merged_alloc)}  "
-        f"partner-only={len(unmatched_partners)}"
-    )
+    output_csv = Path(output_csv)
+    diff_summary_csv = Path(diff_summary_csv)
+    r_and_b_csv = Path(r_and_b_csv)
+    unmatched_partner_csv = Path(unmatched_partner_csv)
+
+    combined.to_csv(output_csv, index=False)
+    print(f"Saved {len(combined)} rows to {output_csv}")
+    print(f"  matched rows={len(combined)}")
     print("Preview:")
     print(combined.head(10).to_string(index=False))
+
+    unmatched_partners.to_csv(unmatched_partner_csv, index=False)
+    print(
+        f"\nSaved {len(unmatched_partners)} unmatched partner rows to {unmatched_partner_csv}"
+    )
 
     # Group-sum of the difference by k3Code / activityName / DynamicColumn.
     diff_summary = (
@@ -87,8 +103,8 @@ def join_allocations():
         .sum()
         .reset_index()
     )
-    diff_summary.to_csv(DIFF_SUMMARY_CSV, index=False)
-    print(f"\nSaved {len(diff_summary)} grouped rows to {DIFF_SUMMARY_CSV}")
+    diff_summary.to_csv(diff_summary_csv, index=False)
+    print(f"\nSaved {len(diff_summary)} grouped rows to {diff_summary_csv}")
     print(diff_summary.head(10).to_string(index=False))
 
     # rAndb: every partner row is retained. Only the rounding partner
@@ -117,11 +133,15 @@ def join_allocations():
         + r_and_b["summedDifference"]
     )
 
-    r_and_b.to_csv(RANDB_CSV, index=False)
-    print(f"\nSaved {len(r_and_b)} partner rows to {RANDB_CSV}")
+    r_and_b.to_csv(r_and_b_csv, index=False)
+    print(f"\nSaved {len(r_and_b)} partner rows to {r_and_b_csv}")
     print(r_and_b.head(10).to_string(index=False))
 
-    return combined
+    return {
+        "combined": combined,
+        "diff_summary": diff_summary,
+        "r_and_b": r_and_b,
+    }
 
 
 if __name__ == "__main__":

@@ -23,6 +23,8 @@ import csv
 import tempfile
 from pathlib import Path
 
+import pandas as pd
+
 from excel_xml import cell_value, clean, col_to_num, load_workbook_values, to_number_if_possible
 from input_files import find_federal_workpaper
 
@@ -260,6 +262,8 @@ def normalize_c00_activity_info(workbook_path: Path, output_path: Path) -> dict[
             if record is not None:
                 records.append(record)
 
+    dataframe = pd.DataFrame(records, columns=headers)
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
@@ -269,6 +273,7 @@ def normalize_c00_activity_info(workbook_path: Path, output_path: Path) -> dict[
     return {
         "headers": headers,
         "records": records,
+        "dataframe": dataframe,
         "output_path": output_path,
         "alloc_method_map": alloc_method_map,
         "active_activity_column_count": len(activity_cols),
